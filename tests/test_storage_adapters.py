@@ -233,12 +233,14 @@ def test_reuse_resumes_after_a_refresh_without_credentials(sa, monkeypatch):
     assert sa.configure_storage({"type": "s3", "bucket": "logs"})["success"]
     current = sa.get_current_storage_config()
     monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 0)
+    configured = sa._reusable_adapter
     reusable[0] = False
     sa.get_storage_adapter(current)
+    assert sa._reusable_adapter is configured
     reusable[0] = True
-    monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 300)
     recovered = sa.get_storage_adapter(current)
-    assert sa.get_storage_adapter(current) is recovered
+    assert recovered is not configured[1]
+    assert sa._reusable_adapter[1] is recovered
 
 
 def test_reset_clears_config_adapter_and_reuse_together(tmp_path, sa):

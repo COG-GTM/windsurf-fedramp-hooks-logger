@@ -419,10 +419,10 @@ _current_adapter: Optional[StorageAdapter] = None
 _reusable_adapter: Optional[tuple] = None
 _adapter_lock = threading.Lock()
 ADAPTER_REUSE_SECONDS = 300
-# Keys passed in the storage config, process env vars, or instance/container role
-# credentials that botocore refreshes itself. Not file- or process-sourced keys,
-# which an operator can rotate or narrow on disk.
-_REUSABLE_AWS_CREDENTIAL_METHODS = frozenset({'explicit', 'env', 'iam-role', 'container-role'})
+# Keys passed in the storage config or process env vars: nothing an operator
+# changes on disk can rotate, narrow or supersede them. Every other source
+# (files, credential_process, SSO, roles) keeps a fresh client per request.
+_REUSABLE_AWS_CREDENTIAL_METHODS = frozenset({'explicit', 'env'})
 
 
 def _get_default_log_dir() -> str:
