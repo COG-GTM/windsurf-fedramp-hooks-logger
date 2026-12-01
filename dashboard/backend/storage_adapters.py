@@ -426,6 +426,11 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
         # Default to local storage
         return LocalStorageAdapter(_get_default_log_dir())
     
+    # The configured config object maps to the adapter configure_storage()
+    # already built and tested; reuse it instead of a new SDK client per call.
+    if config is _current_storage_config and _current_adapter is not None:
+        return _current_adapter
+
     storage_type = config.get('type', 'local')
     
     if storage_type == 'local':

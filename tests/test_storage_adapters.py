@@ -97,3 +97,33 @@ def test_azure_adapter_raises_without_sdk(sa):
 def test_get_storage_adapter_unknown_type_raises(sa):
     with pytest.raises(ValueError, match="Unknown storage type"):
         sa.get_storage_adapter({"type": "ftp"})
+
+
+def test_get_storage_adapter_reuses_configured_adapter(tmp_path, sa):
+    config = {"type": "local", "path": str(tmp_path)}
+    assert sa.configure_storage(config)["success"]
+    configured = sa.get_storage_adapter(sa.get_current_storage_config())
+    assert configured is sa.get_storage_adapter(sa.get_current_storage_config())
+
+    # An equal but distinct config (e.g. a new configure request) still builds and tests a fresh adapter.
+    assert sa.get_storage_adapter(dict(config)) is not configured
+
+    sa.reset_storage()
+    assert sa.get_storage_adapter(config) is not configured
+
+
+def test_configured_s3_adapter_builds_one_client(sa, monkeypatch):
+    built = []
+
+    class FakeS3Adapter:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+
+        def test_connection(self):
+            return {"success": True, "message": "ok"}
+
+    monkeypatch.setattr(sa, "S3StorageAdapter", FakeS3Adapter)
+    assert sa.configure_storage({"type": "s3", "bucket": "logs"})["success"]
+    for _ in range(3):
+        sa.get_storage_adapter(sa.get_current_storage_config())
+    assert len(built) == 1
