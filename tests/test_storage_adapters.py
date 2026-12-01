@@ -217,3 +217,33 @@ def test_s3_adapter_with_shared_file_keys_is_rebuilt_per_request(sa, monkeypatch
 def test_s3_adapter_without_credentials_is_not_reused(sa, monkeypatch, aws_env):
     current = _configure_s3_without_connecting(sa, monkeypatch, {"type": "s3", "bucket": "logs"})
     assert sa.get_storage_adapter(current) is not sa.get_storage_adapter(current)
+
+
+def test_reuse_resumes_after_a_refresh_without_credentials(sa, monkeypatch):
+    reusable = [True]
+
+    class FakeS3Adapter:
+        def __init__(self, **kwargs):
+            self.reusable = reusable[0]
+
+        def test_connection(self):
+            return {"success": True, "message": "ok"}
+
+    monkeypatch.setattr(sa, "S3StorageAdapter", FakeS3Adapter)
+    assert sa.configure_storage({"type": "s3", "bucket": "logs"})["success"]
+    current = sa.get_current_storage_config()
+    monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 0)
+    reusable[0] = False
+    sa.get_storage_adapter(current)
+    reusable[0] = True
+    monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 300)
+    recovered = sa.get_storage_adapter(current)
+    assert sa.get_storage_adapter(current) is recovered
+
+
+def test_reset_clears_config_adapter_and_reuse_together(tmp_path, sa):
+    assert sa.configure_storage({"type": "local", "path": str(tmp_path)})["success"]
+    sa.reset_storage()
+    assert sa.get_current_storage_config() is None
+    assert sa._current_adapter is None
+    assert sa._reusable_adapter is None

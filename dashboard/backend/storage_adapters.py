@@ -453,9 +453,10 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
     if time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
         return entry[1]
     adapter = _build_storage_adapter(config)
-    with _adapter_lock:
-        if _reusable_adapter is entry:
-            _reusable_adapter = (config, adapter, time.monotonic()) if getattr(adapter, 'reusable', False) else None
+    if getattr(adapter, 'reusable', False):
+        with _adapter_lock:
+            if _reusable_adapter is entry:
+                _reusable_adapter = (config, adapter, time.monotonic())
     return adapter
 
 
@@ -527,9 +528,9 @@ def reset_storage():
     global _current_storage_config, _current_adapter, _reusable_adapter
     
     with _adapter_lock:
+        old_adapter = _current_adapter
         _reusable_adapter = None
-    if _current_adapter is not None and hasattr(_current_adapter, 'cleanup'):
-        _current_adapter.cleanup()
-    
-    _current_storage_config = None
-    _current_adapter = None
+        _current_storage_config = None
+        _current_adapter = None
+    if old_adapter is not None and hasattr(old_adapter, 'cleanup'):
+        old_adapter.cleanup()
