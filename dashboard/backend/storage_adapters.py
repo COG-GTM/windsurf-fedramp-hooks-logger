@@ -3,6 +3,7 @@ import os
 import json
 import tempfile
 import shutil
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -405,11 +406,25 @@ class AzureStorageAdapter(StorageAdapter):
 # Global storage configuration
 _current_storage_config: Optional[Dict[str, Any]] = None
 _current_adapter: Optional[StorageAdapter] = None
-# (config, adapter, built_at) published as one tuple so a reader never pairs a
-# config with another config's adapter. Rebuilt after ADAPTER_REUSE_SECONDS so
-# credentials rotated on disk (shared credentials file) are picked up.
+# (config, adapter, built_at, credential_files_stamp) published as one tuple so a
+# reader never pairs a config with another config's adapter. Rebuilt as soon as
+# the AWS shared credentials/config files change, and at least every
+# ADAPTER_REUSE_SECONDS, so it never keeps an identity a fresh client would not use.
 _reusable_adapter: Optional[tuple] = None
+_adapter_lock = threading.Lock()
 ADAPTER_REUSE_SECONDS = 300
+
+
+def _credential_files_stamp() -> tuple:
+    stamp = []
+    for env_var, default in (('AWS_SHARED_CREDENTIALS_FILE', '~/.aws/credentials'),
+                             ('AWS_CONFIG_FILE', '~/.aws/config')):
+        try:
+            st = os.stat(os.path.expanduser(os.environ.get(env_var, default)))
+            stamp.append((st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            stamp.append(None)
+    return tuple(stamp)
 
 
 def _get_default_log_dir() -> str:
@@ -437,11 +452,13 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
     entry = _reusable_adapter
     if entry is None or config is not entry[0]:
         return _build_storage_adapter(config)
-    if time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
+    stamp = _credential_files_stamp()
+    if stamp == entry[3] and time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
         return entry[1]
     adapter = _build_storage_adapter(config)
-    if _reusable_adapter is entry:
-        _reusable_adapter = (config, adapter, time.monotonic())
+    with _adapter_lock:
+        if _reusable_adapter is entry:
+            _reusable_adapter = (config, adapter, time.monotonic(), stamp)
     return adapter
 
 
@@ -483,6 +500,7 @@ def configure_storage(config: Dict[str, Any]) -> Dict[str, Any]:
     global _current_storage_config, _current_adapter, _reusable_adapter
     
     try:
+        stamp = _credential_files_stamp()
         adapter = get_storage_adapter(config)
         result = adapter.test_connection()
         
@@ -491,9 +509,10 @@ def configure_storage(config: Dict[str, Any]) -> Dict[str, Any]:
             if _current_adapter is not None and hasattr(_current_adapter, 'cleanup'):
                 _current_adapter.cleanup()
             
-            _current_storage_config = config
-            _current_adapter = adapter
-            _reusable_adapter = (config, adapter, time.monotonic())
+            with _adapter_lock:
+                _current_storage_config = config
+                _current_adapter = adapter
+                _reusable_adapter = (config, adapter, time.monotonic(), stamp)
         
         return result
     except ImportError as e:
@@ -511,7 +530,8 @@ def reset_storage():
     """Reset storage to default local configuration."""
     global _current_storage_config, _current_adapter, _reusable_adapter
     
-    _reusable_adapter = None
+    with _adapter_lock:
+        _reusable_adapter = None
     if _current_adapter is not None and hasattr(_current_adapter, 'cleanup'):
         _current_adapter.cleanup()
     

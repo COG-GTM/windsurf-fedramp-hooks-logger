@@ -150,3 +150,35 @@ def test_config_published_before_its_adapter_is_not_paired_with_old_adapter(tmp_
     adapter = sa.get_storage_adapter(sa.get_current_storage_config())
     assert adapter is not old_adapter
     assert adapter.base_path == new_dir
+
+
+def test_configured_adapter_is_rebuilt_when_aws_credential_files_change(tmp_path, sa, monkeypatch):
+    creds = tmp_path / "credentials"
+    creds.write_text("[default]\naws_access_key_id = old\n")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "missing-config"))
+    assert sa.configure_storage({"type": "local", "path": str(tmp_path)})["success"]
+    first = sa.get_storage_adapter(sa.get_current_storage_config())
+    assert sa.get_storage_adapter(sa.get_current_storage_config()) is first
+
+    creds.write_text("[default]\naws_access_key_id = rotated-and-longer\n")
+    rebuilt = sa.get_storage_adapter(sa.get_current_storage_config())
+    assert rebuilt is not first
+    assert sa.get_storage_adapter(sa.get_current_storage_config()) is rebuilt
+
+
+def test_refresh_does_not_overwrite_a_concurrent_reconfigure(tmp_path, sa, monkeypatch):
+    old_config = {"type": "local", "path": str(tmp_path)}
+    new_config = {"type": "local", "path": str(tmp_path)}
+    assert sa.configure_storage(old_config)["success"]
+    build = sa._build_storage_adapter
+
+    def build_while_reconfiguring(config):
+        monkeypatch.setattr(sa, "_build_storage_adapter", build)
+        assert sa.configure_storage(new_config)["success"]
+        return build(config)
+
+    monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 0)
+    monkeypatch.setattr(sa, "_build_storage_adapter", build_while_reconfiguring)
+    sa.get_storage_adapter(old_config)
+    assert sa._reusable_adapter[0] is new_config
