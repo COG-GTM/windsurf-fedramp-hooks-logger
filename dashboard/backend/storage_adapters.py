@@ -3,6 +3,8 @@ import os
 import json
 import tempfile
 import shutil
+import threading
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Generator
@@ -54,6 +56,7 @@ class StorageAdapter(ABC):
 
 
 class LocalStorageAdapter(StorageAdapter):
+    reusable = True
     """Adapter for local filesystem storage."""
     
     def __init__(self, base_path: str):
@@ -133,6 +136,9 @@ class S3StorageAdapter(StorageAdapter):
         
         self.session = boto3.Session(region_name=region, **session_kwargs)
         self.s3_client = self.session.client('s3')
+        # The credentials this client signs with (resolved once, at client creation).
+        credentials = getattr(getattr(self.s3_client, '_request_signer', None), '_credentials', None)
+        self.reusable = credentials is not None and credentials.method in _REUSABLE_AWS_CREDENTIAL_METHODS
         self._temp_dir = None
     
     def _get_temp_dir(self) -> Path:
@@ -268,6 +274,7 @@ class AzureStorageAdapter(StorageAdapter):
         self.container_name = container
         self.prefix = path.strip('/')
         
+        self.reusable = True
         # Build connection
         if connection_string:
             self.blob_service = BlobServiceClient.from_connection_string(connection_string)
@@ -288,6 +295,7 @@ class AzureStorageAdapter(StorageAdapter):
                 # Fall back to DefaultAzureCredential (for managed identity)
                 from azure.identity import DefaultAzureCredential
                 credential = DefaultAzureCredential()
+                self.reusable = False
                 account_url = f"https://{account_name}.blob.core.windows.net"
                 self.blob_service = BlobServiceClient(account_url=account_url, credential=credential)
         
@@ -404,6 +412,17 @@ class AzureStorageAdapter(StorageAdapter):
 # Global storage configuration
 _current_storage_config: Optional[Dict[str, Any]] = None
 _current_adapter: Optional[StorageAdapter] = None
+# (config, adapter, built_at) published as one tuple so a reader never pairs a
+# config with another config's adapter. Only adapters whose credentials cannot
+# change underneath them (``adapter.reusable``) are kept, for at most
+# ADAPTER_REUSE_SECONDS; any other adapter is rebuilt per request as before.
+_reusable_adapter: Optional[tuple] = None
+_adapter_lock = threading.Lock()
+ADAPTER_REUSE_SECONDS = 300
+# Keys passed in the storage config or process env vars: nothing an operator
+# changes on disk can rotate, narrow or supersede them. Every other source
+# (files, credential_process, SSO, roles) keeps a fresh client per request.
+_REUSABLE_AWS_CREDENTIAL_METHODS = frozenset({'explicit', 'env'})
 
 
 def _get_default_log_dir() -> str:
@@ -417,7 +436,7 @@ def _get_default_log_dir() -> str:
 
 def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapter:
     """Get the appropriate storage adapter based on configuration."""
-    global _current_storage_config, _current_adapter
+    global _current_storage_config, _current_adapter, _reusable_adapter
     
     # If no config provided, use current or default to local
     if config is None:
@@ -426,6 +445,22 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
         # Default to local storage
         return LocalStorageAdapter(_get_default_log_dir())
     
+    # The configured config object maps to the adapter configure_storage()
+    # already built and tested; reuse it instead of a new SDK client per call.
+    entry = _reusable_adapter
+    if entry is None or config is not entry[0]:
+        return _build_storage_adapter(config)
+    if time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
+        return entry[1]
+    adapter = _build_storage_adapter(config)
+    if getattr(adapter, 'reusable', False):
+        with _adapter_lock:
+            if _reusable_adapter is entry:
+                _reusable_adapter = (config, adapter, time.monotonic())
+    return adapter
+
+
+def _build_storage_adapter(config: Dict[str, Any]) -> StorageAdapter:
     storage_type = config.get('type', 'local')
     
     if storage_type == 'local':
@@ -460,7 +495,7 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
 
 def configure_storage(config: Dict[str, Any]) -> Dict[str, Any]:
     """Configure and set the global storage adapter."""
-    global _current_storage_config, _current_adapter
+    global _current_storage_config, _current_adapter, _reusable_adapter
     
     try:
         adapter = get_storage_adapter(config)
@@ -471,8 +506,10 @@ def configure_storage(config: Dict[str, Any]) -> Dict[str, Any]:
             if _current_adapter is not None and hasattr(_current_adapter, 'cleanup'):
                 _current_adapter.cleanup()
             
-            _current_storage_config = config
-            _current_adapter = adapter
+            with _adapter_lock:
+                _current_storage_config = config
+                _current_adapter = adapter
+                _reusable_adapter = (config, adapter, time.monotonic()) if getattr(adapter, 'reusable', False) else None
         
         return result
     except ImportError as e:
@@ -488,10 +525,12 @@ def get_current_storage_config() -> Optional[Dict[str, Any]]:
 
 def reset_storage():
     """Reset storage to default local configuration."""
-    global _current_storage_config, _current_adapter
+    global _current_storage_config, _current_adapter, _reusable_adapter
     
-    if _current_adapter is not None and hasattr(_current_adapter, 'cleanup'):
-        _current_adapter.cleanup()
-    
-    _current_storage_config = None
-    _current_adapter = None
+    with _adapter_lock:
+        old_adapter = _current_adapter
+        _reusable_adapter = None
+        _current_storage_config = None
+        _current_adapter = None
+    if old_adapter is not None and hasattr(old_adapter, 'cleanup'):
+        old_adapter.cleanup()
