@@ -456,6 +456,9 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
     if stamp == entry[3] and time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
         return entry[1]
     adapter = _build_storage_adapter(config)
+    session = getattr(adapter, 'session', None)
+    if session is not None and session.get_credentials() is None:
+        return adapter  # e.g. instance metadata blip: retry on the next request instead of caching it
     with _adapter_lock:
         if _reusable_adapter is entry:
             _reusable_adapter = (config, adapter, time.monotonic(), stamp)

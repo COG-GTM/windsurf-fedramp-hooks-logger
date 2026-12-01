@@ -182,3 +182,29 @@ def test_refresh_does_not_overwrite_a_concurrent_reconfigure(tmp_path, sa, monke
     monkeypatch.setattr(sa, "_build_storage_adapter", build_while_reconfiguring)
     sa.get_storage_adapter(old_config)
     assert sa._reusable_adapter[0] is new_config
+
+
+def test_refresh_does_not_cache_an_s3_client_without_credentials(sa, monkeypatch):
+    credentials = ["initial"]
+
+    class FakeSession:
+        def get_credentials(self):
+            return credentials[0]
+
+    class FakeS3Adapter:
+        def __init__(self, **kwargs):
+            self.session = FakeSession()
+
+        def test_connection(self):
+            return {"success": True, "message": "ok"}
+
+    monkeypatch.setattr(sa, "S3StorageAdapter", FakeS3Adapter)
+    assert sa.configure_storage({"type": "s3", "bucket": "logs"})["success"]
+    configured = sa._reusable_adapter
+    monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 0)
+    credentials[0] = None
+    sa.get_storage_adapter(sa.get_current_storage_config())
+    assert sa._reusable_adapter is configured
+    credentials[0] = "recovered"
+    refreshed = sa.get_storage_adapter(sa.get_current_storage_config())
+    assert sa._reusable_adapter[1] is refreshed
