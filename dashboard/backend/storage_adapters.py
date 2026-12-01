@@ -135,9 +135,9 @@ class S3StorageAdapter(StorageAdapter):
             session_kwargs['aws_secret_access_key'] = secret_access_key
         
         self.session = boto3.Session(region_name=region, **session_kwargs)
-        # Resolved before the client is built so the client signs with this same object.
-        credentials = self.session.get_credentials()
         self.s3_client = self.session.client('s3')
+        # The credentials this client signs with (resolved once, at client creation).
+        credentials = getattr(getattr(self.s3_client, '_request_signer', None), '_credentials', None)
         self.reusable = credentials is not None and credentials.method in _REUSABLE_AWS_CREDENTIAL_METHODS
         self._temp_dir = None
     

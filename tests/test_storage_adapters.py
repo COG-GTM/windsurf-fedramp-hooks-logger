@@ -249,3 +249,14 @@ def test_reset_clears_config_adapter_and_reuse_together(tmp_path, sa):
     assert sa.get_current_storage_config() is None
     assert sa._current_adapter is None
     assert sa._reusable_adapter is None
+
+
+@pytest.mark.parametrize("method", ["iam-role", "container-role", "shared-credentials-file", "custom-process", "sso"])
+def test_s3_adapter_with_other_credential_sources_is_not_reused(sa, monkeypatch, aws_env, method):
+    from botocore.credentials import Credentials
+    from botocore.session import Session
+
+    monkeypatch.setattr(Session, "get_credentials", lambda self: Credentials("AKIAEXAMPLE", "example", method=method))
+    current = _configure_s3_without_connecting(sa, monkeypatch, {"type": "s3", "bucket": "logs"})
+    assert sa.get_storage_adapter(current).reusable is False
+    assert sa.get_storage_adapter(current) is not sa.get_storage_adapter(current)
