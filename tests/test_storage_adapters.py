@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -116,6 +117,8 @@ def test_configured_s3_adapter_builds_one_client(sa, monkeypatch):
     built = []
 
     class FakeS3Adapter:
+        reusable = True
+
         def __init__(self, **kwargs):
             built.append(kwargs)
 
@@ -152,21 +155,6 @@ def test_config_published_before_its_adapter_is_not_paired_with_old_adapter(tmp_
     assert adapter.base_path == new_dir
 
 
-def test_configured_adapter_is_rebuilt_when_aws_credential_files_change(tmp_path, sa, monkeypatch):
-    creds = tmp_path / "credentials"
-    creds.write_text("[default]\naws_access_key_id = old\n")
-    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
-    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "missing-config"))
-    assert sa.configure_storage({"type": "local", "path": str(tmp_path)})["success"]
-    first = sa.get_storage_adapter(sa.get_current_storage_config())
-    assert sa.get_storage_adapter(sa.get_current_storage_config()) is first
-
-    creds.write_text("[default]\naws_access_key_id = rotated-and-longer\n")
-    rebuilt = sa.get_storage_adapter(sa.get_current_storage_config())
-    assert rebuilt is not first
-    assert sa.get_storage_adapter(sa.get_current_storage_config()) is rebuilt
-
-
 def test_refresh_does_not_overwrite_a_concurrent_reconfigure(tmp_path, sa, monkeypatch):
     old_config = {"type": "local", "path": str(tmp_path)}
     new_config = {"type": "local", "path": str(tmp_path)}
@@ -184,27 +172,48 @@ def test_refresh_does_not_overwrite_a_concurrent_reconfigure(tmp_path, sa, monke
     assert sa._reusable_adapter[0] is new_config
 
 
-def test_refresh_does_not_cache_an_s3_client_without_credentials(sa, monkeypatch):
-    credentials = ["initial"]
 
-    class FakeSession:
-        def get_credentials(self):
-            return credentials[0]
+@pytest.fixture
+def aws_env(tmp_path, monkeypatch):
+    pytest.importorskip("boto3")
+    for name in list(os.environ):
+        if name.startswith("AWS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "missing-config"))
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "missing-credentials"))
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    return tmp_path
 
-    class FakeS3Adapter:
-        def __init__(self, **kwargs):
-            self.session = FakeSession()
 
-        def test_connection(self):
-            return {"success": True, "message": "ok"}
+def _configure_s3_without_connecting(sa, monkeypatch, config):
+    monkeypatch.setattr(sa.S3StorageAdapter, "test_connection", lambda self: {"success": True, "message": "ok"})
+    assert sa.configure_storage(config)["success"]
+    return sa.get_current_storage_config()
 
-    monkeypatch.setattr(sa, "S3StorageAdapter", FakeS3Adapter)
-    assert sa.configure_storage({"type": "s3", "bucket": "logs"})["success"]
-    configured = sa._reusable_adapter
-    monkeypatch.setattr(sa, "ADAPTER_REUSE_SECONDS", 0)
-    credentials[0] = None
-    sa.get_storage_adapter(sa.get_current_storage_config())
-    assert sa._reusable_adapter is configured
-    credentials[0] = "recovered"
-    refreshed = sa.get_storage_adapter(sa.get_current_storage_config())
-    assert sa._reusable_adapter[1] is refreshed
+
+@pytest.mark.parametrize("source", ["config", "env"])
+def test_s3_adapter_with_fixed_keys_is_reused(sa, monkeypatch, aws_env, source):
+    config = {"type": "s3", "bucket": "logs"}
+    if source == "config":
+        config.update(access_key_id="AKIAEXAMPLE", secret_access_key="example")
+    else:
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "example")
+    current = _configure_s3_without_connecting(sa, monkeypatch, config)
+    assert sa.get_storage_adapter(current) is sa.get_storage_adapter(current)
+
+
+def test_s3_adapter_with_shared_file_keys_is_rebuilt_per_request(sa, monkeypatch, aws_env):
+    creds = aws_env / "credentials"
+    creds.write_text("[default]\naws_access_key_id = old\naws_secret_access_key = old\n")
+    monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(creds))
+    current = _configure_s3_without_connecting(sa, monkeypatch, {"type": "s3", "bucket": "logs"})
+    assert sa.get_storage_adapter(current) is not sa.get_storage_adapter(current)
+
+    creds.write_text("[default]\naws_access_key_id = narrowed\naws_secret_access_key = narrowed\n")
+    assert sa.get_storage_adapter(current).session.get_credentials().access_key == "narrowed"
+
+
+def test_s3_adapter_without_credentials_is_not_reused(sa, monkeypatch, aws_env):
+    current = _configure_s3_without_connecting(sa, monkeypatch, {"type": "s3", "bucket": "logs"})
+    assert sa.get_storage_adapter(current) is not sa.get_storage_adapter(current)

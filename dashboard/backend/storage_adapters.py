@@ -56,6 +56,7 @@ class StorageAdapter(ABC):
 
 
 class LocalStorageAdapter(StorageAdapter):
+    reusable = True
     """Adapter for local filesystem storage."""
     
     def __init__(self, base_path: str):
@@ -134,7 +135,10 @@ class S3StorageAdapter(StorageAdapter):
             session_kwargs['aws_secret_access_key'] = secret_access_key
         
         self.session = boto3.Session(region_name=region, **session_kwargs)
+        # Resolved before the client is built so the client signs with this same object.
+        credentials = self.session.get_credentials()
         self.s3_client = self.session.client('s3')
+        self.reusable = credentials is not None and credentials.method in _REUSABLE_AWS_CREDENTIAL_METHODS
         self._temp_dir = None
     
     def _get_temp_dir(self) -> Path:
@@ -270,6 +274,7 @@ class AzureStorageAdapter(StorageAdapter):
         self.container_name = container
         self.prefix = path.strip('/')
         
+        self.reusable = True
         # Build connection
         if connection_string:
             self.blob_service = BlobServiceClient.from_connection_string(connection_string)
@@ -290,6 +295,7 @@ class AzureStorageAdapter(StorageAdapter):
                 # Fall back to DefaultAzureCredential (for managed identity)
                 from azure.identity import DefaultAzureCredential
                 credential = DefaultAzureCredential()
+                self.reusable = False
                 account_url = f"https://{account_name}.blob.core.windows.net"
                 self.blob_service = BlobServiceClient(account_url=account_url, credential=credential)
         
@@ -406,25 +412,17 @@ class AzureStorageAdapter(StorageAdapter):
 # Global storage configuration
 _current_storage_config: Optional[Dict[str, Any]] = None
 _current_adapter: Optional[StorageAdapter] = None
-# (config, adapter, built_at, credential_files_stamp) published as one tuple so a
-# reader never pairs a config with another config's adapter. Rebuilt as soon as
-# the AWS shared credentials/config files change, and at least every
-# ADAPTER_REUSE_SECONDS, so it never keeps an identity a fresh client would not use.
+# (config, adapter, built_at) published as one tuple so a reader never pairs a
+# config with another config's adapter. Only adapters whose credentials cannot
+# change underneath them (``adapter.reusable``) are kept, for at most
+# ADAPTER_REUSE_SECONDS; any other adapter is rebuilt per request as before.
 _reusable_adapter: Optional[tuple] = None
 _adapter_lock = threading.Lock()
 ADAPTER_REUSE_SECONDS = 300
-
-
-def _credential_files_stamp() -> tuple:
-    stamp = []
-    for env_var, default in (('AWS_SHARED_CREDENTIALS_FILE', '~/.aws/credentials'),
-                             ('AWS_CONFIG_FILE', '~/.aws/config')):
-        try:
-            st = os.stat(os.path.expanduser(os.environ.get(env_var, default)))
-            stamp.append((st.st_ino, st.st_size, st.st_mtime_ns))
-        except OSError:
-            stamp.append(None)
-    return tuple(stamp)
+# Keys passed in the storage config, process env vars, or instance/container role
+# credentials that botocore refreshes itself. Not file- or process-sourced keys,
+# which an operator can rotate or narrow on disk.
+_REUSABLE_AWS_CREDENTIAL_METHODS = frozenset({'explicit', 'env', 'iam-role', 'container-role'})
 
 
 def _get_default_log_dir() -> str:
@@ -452,16 +450,12 @@ def get_storage_adapter(config: Optional[Dict[str, Any]] = None) -> StorageAdapt
     entry = _reusable_adapter
     if entry is None or config is not entry[0]:
         return _build_storage_adapter(config)
-    stamp = _credential_files_stamp()
-    if stamp == entry[3] and time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
+    if time.monotonic() - entry[2] < ADAPTER_REUSE_SECONDS:
         return entry[1]
     adapter = _build_storage_adapter(config)
-    session = getattr(adapter, 'session', None)
-    if session is not None and session.get_credentials() is None:
-        return adapter  # e.g. instance metadata blip: retry on the next request instead of caching it
     with _adapter_lock:
         if _reusable_adapter is entry:
-            _reusable_adapter = (config, adapter, time.monotonic(), stamp)
+            _reusable_adapter = (config, adapter, time.monotonic()) if getattr(adapter, 'reusable', False) else None
     return adapter
 
 
@@ -503,7 +497,6 @@ def configure_storage(config: Dict[str, Any]) -> Dict[str, Any]:
     global _current_storage_config, _current_adapter, _reusable_adapter
     
     try:
-        stamp = _credential_files_stamp()
         adapter = get_storage_adapter(config)
         result = adapter.test_connection()
         
@@ -515,7 +508,7 @@ def configure_storage(config: Dict[str, Any]) -> Dict[str, Any]:
             with _adapter_lock:
                 _current_storage_config = config
                 _current_adapter = adapter
-                _reusable_adapter = (config, adapter, time.monotonic(), stamp)
+                _reusable_adapter = (config, adapter, time.monotonic()) if getattr(adapter, 'reusable', False) else None
         
         return result
     except ImportError as e:
