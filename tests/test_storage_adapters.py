@@ -127,3 +127,26 @@ def test_configured_s3_adapter_builds_one_client(sa, monkeypatch):
     for _ in range(3):
         sa.get_storage_adapter(sa.get_current_storage_config())
     assert len(built) == 1
+
+
+def test_configured_adapter_is_rebuilt_after_reuse_window(tmp_path, sa, monkeypatch):
+    assert sa.configure_storage({"type": "local", "path": str(tmp_path)})["success"]
+    first = sa.get_storage_adapter(sa.get_current_storage_config())
+    now = sa.time.monotonic()
+    monkeypatch.setattr(sa.time, "monotonic", lambda: now + sa.ADAPTER_REUSE_SECONDS + 1)
+    refreshed = sa.get_storage_adapter(sa.get_current_storage_config())
+    assert refreshed is not first
+    assert sa.get_storage_adapter(sa.get_current_storage_config()) is refreshed
+
+
+def test_config_published_before_its_adapter_is_not_paired_with_old_adapter(tmp_path, sa):
+    old_dir, new_dir = tmp_path / "old", tmp_path / "new"
+    old_dir.mkdir()
+    new_dir.mkdir()
+    assert sa.configure_storage({"type": "local", "path": str(old_dir)})["success"]
+    old_adapter = sa.get_storage_adapter(sa.get_current_storage_config())
+    # Simulate a reader landing between the two publishes of a concurrent configure.
+    sa._current_storage_config = {"type": "local", "path": str(new_dir)}
+    adapter = sa.get_storage_adapter(sa.get_current_storage_config())
+    assert adapter is not old_adapter
+    assert adapter.base_path == new_dir
