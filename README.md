@@ -7,6 +7,7 @@ Comprehensive logging for all Windsurf Cascade hook events with a dashboard for 
 Before installing, ensure you have:
 - **Python 3.8+** installed (`python3 --version` to check)
 - **Node.js 18+** and **npm** installed (`node --version` and `npm --version` to check)
+- On Debian/Ubuntu, the **venv** module for your Python (`sudo apt install python3-venv`); the dashboard creates a virtual environment on first run and fails with "ensurepip is not available" without it
 - **Windsurf** IDE installed and run at least once (creates required directories)
 
 ## Quick Start
@@ -41,7 +42,19 @@ python install_hooks.py
 
 ### Step 3: Launch the Dashboard
 
-**Easiest Method - Create a Desktop Shortcut:**
+> **Known issue:** the backend imports `config.py` from the repository root, but the start scripts (and the desktop shortcuts, which call them) run `app.py` from `dashboard/backend` without the repository root on the Python import path, so the backend exits with `ModuleNotFoundError: No module named 'config'` and the dashboard loads with no data. Until that is fixed, start the dashboard with the commands below rather than the desktop shortcut.
+
+**Run from the repository root:**
+```bash
+# macOS/Linux
+PYTHONPATH="$PWD" ./dashboard/start.sh
+
+# Windows (cmd)
+set PYTHONPATH=%CD%
+dashboard\start.bat
+```
+
+**Desktop shortcut** (affected by the known issue above):
 ```bash
 # macOS/Linux
 python3 create_launcher.py
@@ -50,15 +63,6 @@ python3 create_launcher.py
 python create_launcher.py
 ```
 Then double-click the shortcut created on your Desktop.
-
-**Alternative - Run Directly:**
-```bash
-# macOS/Linux
-./dashboard/start.sh
-
-# Windows
-dashboard\start.bat
-```
 
 The dashboard will:
 1. Create a Python virtual environment (first run only)
@@ -152,7 +156,7 @@ chmod +x "Windsurf Logger Dashboard.command"
 2. Delete the virtual environment and retry:
    ```bash
    rm -rf dashboard/backend/venv
-   ./dashboard/start.sh
+   PYTHONPATH="$PWD" ./dashboard/start.sh
    ```
 
 ### Hooks not working after install
